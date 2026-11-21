@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import logging
+import math
+import re
 from datetime import datetime, timezone
 from typing import Any, cast
 
@@ -13,6 +16,8 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from .const import DOMAIN
 from .coordinator import GlurooCoordinator, GoogleUploader
 from .models import GlurooSnapshot, find_numeric
+
+_LOGGER = logging.getLogger(__name__)
 
 
 async def async_setup_entry(hass, entry, async_add_entities) -> None:
@@ -55,6 +60,20 @@ class GlurooSensorBase(CoordinatorEntity[GlurooCoordinator], SensorEntity):
     def available(self) -> bool:
         """Only expose values after a successful coordinator refresh."""
         return self.coordinator.last_update_success and self.coordinator.data is not None
+
+    @property
+    def state(self):
+        """Return the entity state, logging a computation failure instead of raising."""
+        try:
+            return super().state
+        except Exception as err:  # noqa: BLE001 - one bad payload must not raise in HA
+            _LOGGER.warning(
+                "Gluroo sensor %s failed to compute a state: %s: %s",
+                getattr(self, "entity_id", "unknown"),
+                type(err).__name__,
+                err,
+            )
+            return None
 
     @property
     def _snapshot(self) -> GlurooSnapshot | None:
@@ -232,38 +251,70 @@ class GlurooGoogleHealthStatusSensor(GlurooSensorBase):
         }
 
 
+_NUMERIC_RE = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?\Z")
+_MAX_EPOCH_MS = 32_503_680_000_000
+
+
+def _as_number(value: Any) -> float | None:
+    """Convert a JSON scalar to a finite float without raising."""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        if value.bit_length() > 1023:
+            return None
+        return float(value)
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, str):
+        text = value.strip()
+        if not _NUMERIC_RE.match(text):
+            return None
+        result = float(text)
+        return result if math.isfinite(result) else None
+    return None
+
+
 def _first_number(document: dict[str, Any], keys: tuple[str, ...]) -> float | None:
     """Return the first finite numeric treatment field."""
     for key in keys:
-        value = document.get(key)
-        try:
-            result = float(value)
-        except (TypeError, ValueError):
-            continue
-        if result == result and result not in (float("inf"), float("-inf")):
+        result = _as_number(document.get(key))
+        if result is not None:
             return result
     return None
 
 
 def _latest_document(documents: tuple[dict[str, Any], ...]) -> dict[str, Any]:
     """Return the most recent document using common Nightscout time fields."""
-    if not documents:
+    items = [item for item in documents or () if isinstance(item, dict)]
+    if not items:
         return {}
-    return max(documents, key=_document_time)
+    return max(items, key=_document_time)
+
+
+def _parse_iso(raw: str) -> datetime | None:
+    """Parse an ISO timestamp, returning None when the value is not one."""
+    text = raw.strip().replace("Z", "+00:00")
+    if len(text) < 19:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
 
 
 def _document_time(document: dict[str, Any]) -> datetime:
     """Parse a common Nightscout document time for local ordering."""
-    value = document.get("date")
-    try:
-        return datetime.fromtimestamp(float(value) / 1000, tz=timezone.utc)
-    except (TypeError, ValueError, OverflowError, OSError):
-        pass
-    raw = document.get("created_at") or document.get("dateString")
-    if isinstance(raw, str):
-        try:
-            parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-            return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
-        except ValueError:
-            pass
+    if not isinstance(document, dict):
+        return datetime.min.replace(tzinfo=timezone.utc)
+    for key in ("date", "mills"):
+        milliseconds = _as_number(document.get(key))
+        if milliseconds is not None and 0 <= milliseconds <= _MAX_EPOCH_MS:
+            return datetime.fromtimestamp(milliseconds / 1000, tz=timezone.utc)
+    for key in ("created_at", "dateString"):
+        raw = document.get(key)
+        if isinstance(raw, str):
+            parsed = _parse_iso(raw)
+            if parsed is not None:
+                return parsed
     return datetime.min.replace(tzinfo=timezone.utc)

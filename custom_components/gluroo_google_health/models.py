@@ -6,38 +6,49 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 import hashlib
 import math
+import re
 from typing import Any
+
+
+_NUMERIC_RE = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?\Z")
+_MAX_EPOCH_MS = 32_503_680_000_000
 
 
 def _number(value: Any) -> float | None:
     """Return a finite float, or None for missing/invalid values."""
-    try:
-        result = float(value)
-    except (TypeError, ValueError):
+    if isinstance(value, bool) or value is None:
         return None
-    return result if math.isfinite(result) else None
+    if isinstance(value, int):
+        if value.bit_length() > 1023:
+            return None
+        return float(value)
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, str):
+        text = value.strip()
+        if not _NUMERIC_RE.match(text):
+            return None
+        result = float(text)
+        return result if math.isfinite(result) else None
+    return None
 
 
 def _timestamp(entry: dict[str, Any]) -> datetime | None:
     """Read a Nightscout timestamp."""
-    raw = entry.get("date")
-    if raw is not None:
-        try:
-            milliseconds = float(raw)
-            if math.isfinite(milliseconds):
-                return datetime.fromtimestamp(milliseconds / 1000, tz=timezone.utc)
-        except (TypeError, ValueError, OverflowError, OSError):
-            pass
+    milliseconds = _number(entry.get("date"))
+    if milliseconds is not None and 0 <= milliseconds <= _MAX_EPOCH_MS:
+        return datetime.fromtimestamp(milliseconds / 1000, tz=timezone.utc)
     date_string = entry.get("dateString") or entry.get("created_at")
     if isinstance(date_string, str):
-        try:
-            value = date_string.replace("Z", "+00:00")
-            parsed = datetime.fromisoformat(value)
+        text = date_string.strip().replace("Z", "+00:00")
+        if len(text) >= 19:
+            try:
+                parsed = datetime.fromisoformat(text)
+            except ValueError:
+                return None
             if parsed.tzinfo is None:
                 parsed = parsed.replace(tzinfo=timezone.utc)
             return parsed.astimezone(timezone.utc)
-        except ValueError:
-            return None
     return None
 
 
@@ -157,22 +168,28 @@ def as_documents(value: Any) -> list[dict[str, Any]]:
     return []
 
 
-def find_numeric(value: Any, names: set[str]) -> float | None:
+MAX_STATUS_DEPTH = 12
+
+
+def find_numeric(value: Any, names: set[str], depth: int = 0) -> float | None:
     """Find a named numeric value in nested OpenAPS/Loop status data."""
+    if depth > MAX_STATUS_DEPTH:
+        return None
     if isinstance(value, dict):
         for key, item in value.items():
-            normalized = key.lower().replace("-", "_")
-            suffix = normalized.removeprefix("gluroo").lstrip("_")
-            if normalized in names or suffix in names:
-                number = _number(item)
-                if number is not None:
-                    return number
-            found = find_numeric(item, names)
+            if isinstance(key, str):
+                normalized = key.lower().replace("-", "_")
+                suffix = normalized.removeprefix("gluroo").lstrip("_")
+                if normalized in names or suffix in names:
+                    number = _number(item)
+                    if number is not None:
+                        return number
+            found = find_numeric(item, names, depth + 1)
             if found is not None:
                 return found
     elif isinstance(value, list):
         for item in value:
-            found = find_numeric(item, names)
+            found = find_numeric(item, names, depth + 1)
             if found is not None:
                 return found
     return None

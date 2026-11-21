@@ -106,3 +106,48 @@ def test_missing_delta_stays_unknown_after_long_gap() -> None:
         "old", 141, datetime(2026, 9, 8, 13, 50, tzinfo=timezone.utc), None, "Flat", {}
     )
     assert models.derive_missing_deltas((newest, older))[0].delta is None
+
+
+def test_number_parsing_never_raises() -> None:
+    assert models._number(None) is None
+    assert models._number(True) is None
+    assert models._number("") is None
+    assert models._number("not-a-number") is None
+    assert models._number(10**400) is None
+    assert models._number("1e999") is None
+    assert models._number(float("inf")) is None
+    assert models._number([1]) is None
+    assert models._number(2.5) == 2.5
+    assert models._number("42") == 42
+    assert models._number(" 7 ") == 7
+    assert models._number(7) == 7
+
+
+def test_timestamp_falls_back_when_date_is_missing() -> None:
+    assert models._timestamp({"date": None}) is None
+    assert models._timestamp({"date": "junk"}) is None
+    assert models._timestamp({"date": {}}) is None
+    parsed = models._timestamp({"date": None, "created_at": "2026-11-20T05:12:13.000Z"})
+    assert parsed == datetime(2026, 11, 20, 5, 12, 13, tzinfo=timezone.utc)
+    assert models._timestamp({"mills": 1795151533000}) is None
+    assert models._timestamp({"date": 1795151533000}) == datetime(
+        2026, 11, 20, 5, 12, 13, tzinfo=timezone.utc
+    )
+
+
+def test_find_numeric_is_depth_capped() -> None:
+    shallow: dict = {}
+    cursor = shallow
+    for _ in range(6):
+        cursor["nested"] = {}
+        cursor = cursor["nested"]
+    cursor["iob"] = 1.5
+    assert models.find_numeric(shallow, {"iob"}) == 1.5
+
+    deep: dict = {}
+    cursor = deep
+    for _ in range(20):
+        cursor["nested"] = {}
+        cursor = cursor["nested"]
+    cursor["iob"] = 1.5
+    assert models.find_numeric(deep, {"iob"}) is None

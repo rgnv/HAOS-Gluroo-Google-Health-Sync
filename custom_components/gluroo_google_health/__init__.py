@@ -1,5 +1,6 @@
 """Gluroo Google Health Sync integration."""
 
+import asyncio
 from dataclasses import dataclass
 
 from homeassistant.config_entries import ConfigEntry
@@ -53,10 +54,21 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         raise ConfigEntryNotReady(str(err)) from err
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    sync_lock = asyncio.Lock()
+    last_status = uploader.status
+
     async def sync_google_and_refresh_status() -> None:
-        """Sync readings and refresh the status sensor after uploader state changes."""
-        await uploader.async_sync(coordinator.data)
-        coordinator.async_update_listeners()
+        """Upload new readings, then notify listeners only when the upload status changes."""
+        nonlocal last_status
+        async with sync_lock:
+            if coordinator.data is None:
+                return
+            await uploader.async_sync(coordinator.data)
+            status = uploader.status
+            changed = status != last_status
+            last_status = status
+        if changed:
+            coordinator.async_update_listeners()
 
     entry.async_on_unload(
         coordinator.async_add_listener(
